@@ -94,6 +94,10 @@ impl Raster {
         Self::index(data)
     }
 
+    pub fn file_size(&self) -> usize {
+        self.data.len()
+    }
+
     fn index(data: Bytes) -> Result<Self> {
         let (order, flavor, first) = read_header(&data)?;
         let base = read_ifd(&data, usize::try_from(first)?, order, flavor)?;
@@ -407,7 +411,9 @@ mod tests {
             .write_frame_u16(&(0..16).map(|p| p * 256).collect::<Vec<_>>())
             .unwrap();
         let data = writer.finish().unwrap().into_inner();
+        let file_size = data.len();
         let raster = Raster::index(data.into()).unwrap();
+        assert_eq!(raster.file_size(), file_size);
         let patch = Patch {
             level: 0,
             x: 1..4,

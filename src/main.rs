@@ -150,10 +150,11 @@ impl eframe::App for Viewer {
                         ctx.request_repaint();
                     }
                     ui.label(format!(
-                        "{:.2}%  ·  {}×{} px",
+                        "{:.2}%  ·  {}×{} px  ·  {}",
                         doc.zoom * 100.0,
                         doc.size.x as u32,
-                        doc.size.y as u32
+                        doc.size.y as u32,
+                        doc.file_size_label
                     ));
                 }
                 if self.opening.is_some() {
@@ -244,6 +245,7 @@ struct Rendered {
 
 struct Document {
     raster: Arc<Raster>,
+    file_size_label: String,
     size: Vec2,
     center: Vec2,
     zoom: f32,
@@ -260,6 +262,7 @@ impl Document {
         let [w, h] = raster.levels[0].size();
         let size = vec2(w as f32, h as f32);
         Self {
+            file_size_label: format_file_size(raster.file_size()),
             raster: Arc::new(raster),
             size,
             center: size * 0.5,
@@ -492,5 +495,40 @@ impl Document {
         });
         self.pending = Some((patch, task));
         ctx.request_repaint();
+    }
+}
+
+fn format_file_size(bytes: usize) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+
+    let mut size = bytes as f64 / 1000.0;
+    for unit in ["KB", "MB", "GB", "TB", "PB"] {
+        // Use the next unit when rounding would display 1000.0.
+        if size < 999.95 {
+            return format!("{size:.1} {unit}");
+        }
+        size /= 1000.0;
+    }
+    format!("{size:.1} EB")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_file_size;
+
+    #[test]
+    fn file_size_uses_decimal_units() {
+        for (bytes, expected) in [
+            (999, "999 B"),
+            (1000, "1.0 KB"),
+            (999_949, "999.9 KB"),
+            (999_950, "1.0 MB"),
+            (1_500_000, "1.5 MB"),
+            (2_400_000_000, "2.4 GB"),
+        ] {
+            assert_eq!(format_file_size(bytes), expected);
+        }
     }
 }
