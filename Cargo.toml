@@ -1,0 +1,19 @@
+[package]
+name = "tifon"
+version = "1.0.0"
+edition = "2021"
+description = "A desktop TIFF and GeoTIFF viewer for orthophotos"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "Tifon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.34", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+fast-tiff-lib = "0.28.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+memmap2 = "0.9"
+rfd = "0.18"
