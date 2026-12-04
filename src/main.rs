@@ -23,7 +23,9 @@ fn main() -> eframe::Result {
     macos_open::install();
 
     let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 760.0]);
-    // On macOS, a runtime window icon would override the bundle's AppIcon.
+    // Keep the bundle's AppIcon instead of eframe's fallback icon on macOS.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(egui::IconData::default());
     #[cfg(not(target_os = "macos"))]
     let viewport = if let Ok(icon) = image::load_from_memory(include_bytes!(
         "../assets/Assets.xcassets/AppIcon.appiconset/AppIcon@2x.png"
