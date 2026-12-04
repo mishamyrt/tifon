@@ -487,41 +487,55 @@ mod tests {
     }
 
     #[test]
-    fn zoom_changes_the_map_scale_without_resizing_the_window() {
-        use eframe::egui;
+    fn keyboard_zoom_changes_only_the_map_scale() {
+        use eframe::{egui, App};
+        use std::cmp::Ordering::{Greater, Less};
         let raster = Raster::index(tiled_pyramid(false).into()).unwrap();
-        let mut doc = crate::Document::new(raster);
         let ctx = egui::Context::default();
+        let mut app = crate::Viewer::new(&ctx);
+        app.document = Some(crate::Document::new(raster));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let frame = |doc: &mut crate::Document, events| {
+        let frame = |app: &mut crate::Viewer, events| {
             let input = egui::RawInput {
                 screen_rect: Some(screen),
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| doc.canvas(ui, 0))
+            ctx.run_ui(input, |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()))
         };
-        frame(&mut doc, Vec::new());
-        let before = doc.zoom;
-        let output = frame(
-            &mut doc,
-            vec![egui::Event::Key {
-                key: egui::Key::Equals,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::COMMAND,
-            }],
-        );
-        assert!(doc.zoom > before);
-        assert!(output.viewport_output.values().all(|viewport| {
-            viewport.commands.iter().all(|command| {
-                !matches!(
-                    command,
-                    egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_)
-                )
-            })
-        }));
+        frame(&mut app, Vec::new());
+        let ui_zoom = ctx.zoom_factor();
+        for (key, direction) in [
+            (egui::Key::Plus, Greater),
+            (egui::Key::Equals, Greater),
+            (egui::Key::Minus, Less),
+        ] {
+            let before = app.document.as_ref().unwrap().zoom;
+            let output = frame(
+                &mut app,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+            );
+            let after = app.document.as_ref().unwrap().zoom;
+            assert_eq!(after.partial_cmp(&before), Some(direction), "{key:?}");
+            assert!(output.viewport_output.values().all(|viewport| {
+                viewport.commands.iter().all(|command| {
+                    !matches!(
+                        command,
+                        egui::ViewportCommand::InnerSize(_)
+                            | egui::ViewportCommand::OuterPosition(_)
+                    )
+                })
+            }));
+            // egui applies a pending UI zoom change at the start of the next frame.
+            frame(&mut app, Vec::new());
+            assert_eq!(ctx.zoom_factor(), ui_zoom, "{key:?}");
+        }
     }
 
     #[test]

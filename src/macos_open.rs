@@ -1,4 +1,4 @@
-//! macOS "Open With" / double-click file handling.
+//! macOS File menu and Finder integration.
 //!
 //! On macOS, opening a document from Finder (double-click, drag-onto-icon, or
 //! "Open With") does NOT put the path in `argv` the way Windows and Linux do —
@@ -38,10 +38,15 @@
 //! and libobjc (runtime).
 
 use eframe::egui;
+use objc2::runtime::Sel;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+use objc2_foundation::ns_string;
 use std::ffi::{c_void, CStr, OsString};
 use std::os::raw::{c_char, c_long};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 // --- Apple Event Manager FFI (CoreServices.framework) --------------------
@@ -203,6 +208,59 @@ fn deliver(paths: Vec<PathBuf>) {
 pub fn set_ctx(ctx: egui::Context) {
     let _ = ctx_slot().set(ctx);
     install_ae_handler();
+    install_file_menu();
+}
+
+static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_open_request() -> bool {
+    OPEN_REQUESTED.swap(false, Relaxed)
+}
+
+fn install_file_menu() {
+    let mtm = MainThreadMarker::new().expect("eframe creates the app on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    let (Some(menu_bar), Some(delegate)) = (app.mainMenu(), app.delegate()) else {
+        eprintln!("macOS: couldn't install the File menu");
+        return;
+    };
+    let target: &objc2::runtime::AnyObject = delegate.as_ref();
+    let action_name = c"tifonOpenFile:";
+    // SAFETY: winit owns the delegate for the event loop's lifetime. The
+    // action's signature matches AppKit's void action(id sender) convention.
+    unsafe {
+        if class_addMethod(
+            std::ptr::from_ref(target.class()).cast_mut().cast(),
+            sel_registerName(action_name.as_ptr()),
+            request_open as *mut c_void,
+            c"v@:@".as_ptr(),
+        ) == 0
+        {
+            eprintln!("macOS: couldn't register the File menu action");
+            return;
+        }
+
+        let file = NSMenu::initWithTitle(mtm.alloc(), ns_string!("File"));
+        let open = file.addItemWithTitle_action_keyEquivalent(
+            ns_string!("Open…"),
+            Some(Sel::register(action_name)),
+            ns_string!("o"),
+        );
+        open.setTarget(Some(target));
+
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(ns_string!("File"));
+        menu_bar.insertItem_atIndex(&item, 1.min(menu_bar.numberOfItems()));
+        menu_bar.setSubmenu_forItem(Some(&file), &item);
+    }
+}
+
+extern "C" fn request_open(_this: *mut c_void, _cmd: *const c_void, _sender: *mut c_void) {
+    // Show the dialog after AppKit has finished handling the menu action.
+    OPEN_REQUESTED.store(true, Relaxed);
+    if let Some(ctx) = ctx_slot().get() {
+        ctx.request_repaint();
+    }
 }
 
 /// Drain any paths delivered since the last call.

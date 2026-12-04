@@ -51,7 +51,7 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             macos_open::set_ctx(cc.egui_ctx.clone());
 
-            let mut app = Viewer::default();
+            let mut app = Viewer::new(&cc.egui_ctx);
             if let Some(path) = std::env::args_os().nth(1) {
                 app.open(&cc.egui_ctx, path.into());
             }
@@ -68,6 +68,12 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn new(ctx: &Context) -> Self {
+        // The viewer uses the zoom shortcuts for the image.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        Self::default()
+    }
+
     fn open(&mut self, ctx: &Context, path: PathBuf) {
         let name = path
             .file_name()
@@ -77,6 +83,15 @@ impl Viewer {
         self.document = None;
         self.error = None;
         self.opening = Some(Task::spawn(ctx, move |_| Raster::open(&path).map(Some)));
+    }
+
+    fn open_dialog(&mut self, ctx: &Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("TIFF", &["tif", "tiff"])
+            .pick_file()
+        {
+            self.open(ctx, path);
+        }
     }
 
     fn poll_open(&mut self) {
@@ -105,38 +120,34 @@ impl eframe::App for Viewer {
         if let Some(path) = dropped {
             self.open(&ctx, path);
         }
+        #[cfg(target_os = "macos")]
+        let open_requested = macos_open::take_open_request();
+        #[cfg(not(target_os = "macos"))]
+        let open_requested = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::O,
+            ))
+        });
+        if open_requested {
+            self.open_dialog(&ctx);
+        }
         self.poll_open();
         if let Some(doc) = &mut self.document {
             doc.poll(&ctx, &mut self.error);
         }
 
-        let mut zoom_step = 0;
-        egui::Panel::top("toolbar").show_inside(ui, |ui| {
+        egui::Panel::bottom("status").show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                let cmd_o = ui.input_mut(|i| {
-                    i.consume_shortcut(&egui::KeyboardShortcut::new(
-                        egui::Modifiers::COMMAND,
-                        egui::Key::O,
-                    ))
-                });
-                if ui.button("Open…").clicked() || cmd_o {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("TIFF", &["tif", "tiff"])
-                        .pick_file()
-                    {
-                        self.open(&ctx, path);
-                    }
+                ui.set_min_height(ui.spacing().interact_size.y);
+                #[cfg(not(target_os = "macos"))]
+                if ui.button("Open…").clicked() {
+                    self.open_dialog(&ctx);
                 }
                 if let Some(doc) = &mut self.document {
                     if ui.button("Fit").clicked() {
                         doc.fit = true;
                         ctx.request_repaint();
-                    }
-                    if ui.button("−").on_hover_text("Zoom out").clicked() {
-                        zoom_step = -1;
-                    }
-                    if ui.button("+").on_hover_text("Zoom in").clicked() {
-                        zoom_step = 1;
                     }
                     ui.label(format!(
                         "{:.2}%  ·  {}×{} px",
@@ -145,12 +156,6 @@ impl eframe::App for Viewer {
                         doc.size.y as u32
                     ));
                 }
-            });
-        });
-
-        egui::Panel::bottom("status").show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(ui.spacing().interact_size.y);
                 if self.opening.is_some() {
                     ui.spinner();
                     ui.label("Opening TIFF…");
@@ -179,7 +184,7 @@ impl eframe::App for Viewer {
 
         egui::CentralPanel::no_frame().show_inside(ui, |ui| {
             if let Some(doc) = &mut self.document {
-                doc.canvas(ui, zoom_step);
+                doc.canvas(ui);
             } else if self.opening.is_none() && self.error.is_none() {
                 ui.centered_and_justified(|ui| ui.label("Open or drop a TIFF to view it."));
             }
@@ -296,7 +301,7 @@ impl Document {
         }
     }
 
-    fn canvas(&mut self, ui: &mut egui::Ui, zoom_step: i32) {
+    fn canvas(&mut self, ui: &mut egui::Ui) {
         let view = ui.available_rect_before_wrap();
         if view.width() < 1.0 || view.height() < 1.0 {
             return;
@@ -352,8 +357,7 @@ impl Document {
             } else {
                 1.0
             };
-            let factor =
-                gesture * 1.45f32.powf((notches + (keys + zoom_step) as f32).clamp(-4.0, 4.0));
+            let factor = gesture * 1.45f32.powf((notches + keys as f32).clamp(-4.0, 4.0));
             let pan = if response.dragged() {
                 input.pointer.delta()
             } else if cursor.is_some() && factor == 1.0 {

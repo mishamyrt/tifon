@@ -21,8 +21,10 @@ The command builds a release for the current Mac and signs the bundle ad hoc for
 cargo run --locked --release -- /path/to/orthophoto.tif
 ```
 
-Open a file from the toolbar or drop it on the canvas. Scroll or pinch to zoom,
-drag to pan, and click **Fit** to return to the whole image.
+On macOS, choose **File → Open…** or press **⌘O**. On other platforms, use
+**Open…** in the status bar or press **Ctrl+O**. You can also drop a file on the
+canvas. Scroll or pinch to zoom, drag to pan, and click **Fit** in the status bar
+to return to the whole image.
 
 Tifon displays the first image of a TIFF, including its internal pyramid when
 present. It supports unsigned 8- and 16-bit grayscale and RGB images, and
