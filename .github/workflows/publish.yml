@@ -3,7 +3,7 @@ name: Publish
 on:
   push:
     tags:
-      - 'v.[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: write
@@ -29,8 +29,8 @@ jobs:
         run: |
           pkgid=$(cargo pkgid --locked -p tifon)
           version=${pkgid##*[@#]}
-          if [[ "$GITHUB_REF_NAME" != "v.$version" ]]; then
-            echo "::error::Release tag must be v.$version to match Cargo.toml"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must be v$version to match Cargo.toml"
             exit 1
           fi
 
@@ -77,7 +77,7 @@ jobs:
         run: |
           tag=$GITHUB_REF_NAME
           if ! gh release view "$tag" > /dev/null 2>&1; then
-            gh release create "$tag" --verify-tag --draft --generate-notes --title "Tifon ${tag#v.}"
+            gh release create "$tag" --verify-tag --draft --generate-notes --title "Tifon ${tag#v}"
           fi
 
           # Keep the published archive intact if a run is retried after a tap update fails.
@@ -103,7 +103,7 @@ jobs:
       - name: Publish Homebrew cask
         working-directory: homebrew-tap
         run: |
-          version=${GITHUB_REF_NAME#v.}
+          version=${GITHUB_REF_NAME#v}
           cask=Casks/tifon.rb
           if [[ -f "$cask" ]] && ruby -rrubygems/version -e '
             current = File.read(ARGV[0])[/^  version "([^"]+)"/, 1]
