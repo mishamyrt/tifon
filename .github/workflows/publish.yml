@@ -1,0 +1,146 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v.[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  queue: max
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build universal Tifon.app
+        run: |
+          pkgid=$(cargo pkgid --locked -p tifon)
+          version=${pkgid##*[@#]}
+          if [[ "$GITHUB_REF_NAME" != "v.$version" ]]; then
+            echo "::error::Release tag must be v.$version to match Cargo.toml"
+            exit 1
+          fi
+
+          rustup target add x86_64-apple-darwin
+          make build
+          cargo build --locked --release --bin Tifon --target-dir target --target x86_64-apple-darwin
+          binary=target/Tifon.app/Contents/MacOS/Tifon
+          lipo -create "$binary" target/x86_64-apple-darwin/release/Tifon -output target/Tifon-universal
+          mv target/Tifon-universal "$binary"
+          lipo "$binary" -verify_arch arm64
+          lipo "$binary" -verify_arch x86_64
+
+      - name: Sign and archive Tifon.app
+        env:
+          P12_CERTIFICATE_BASE64: ${{ secrets.P12_CERTIFICATE_BASE64 }}
+          P12_CERTIFICATE_PASSWORD: ${{ secrets.P12_CERTIFICATE_PASSWORD }}
+          P12_CERTIFICATE_NAME: ${{ secrets.P12_CERTIFICATE_NAME }}
+        run: |
+          : "${P12_CERTIFICATE_BASE64:?Set the P12_CERTIFICATE_BASE64 repository secret}"
+          : "${P12_CERTIFICATE_PASSWORD:?Set the P12_CERTIFICATE_PASSWORD repository secret}"
+          : "${P12_CERTIFICATE_NAME:?Set the P12_CERTIFICATE_NAME repository secret}"
+          umask 077
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/tifon-signing.XXXXXX")
+          keychain="$signing_dir/signing.keychain-db"
+          trap 'if [[ -f "$keychain" ]]; then security delete-keychain "$keychain" || true; fi; rm -rf "$signing_dir"' EXIT
+          password=$(openssl rand -hex 32)
+          printf '%s' "$P12_CERTIFICATE_BASE64" | base64 --decode > "$signing_dir/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$signing_dir/signing.p12" -k "$keychain" -P "$P12_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security find-certificate -c "$P12_CERTIFICATE_NAME" -p "$keychain" > "$signing_dir/signing.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$keychain" "$signing_dir/signing.pem"
+
+          app=target/Tifon.app
+          codesign --force --sign "$P12_CERTIFICATE_NAME" --keychain "$keychain" --timestamp=none "$app"
+          codesign --verify --strict --all-architectures "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Tifon.zip"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --draft --generate-notes --title "Tifon ${tag#v.}"
+          fi
+
+          # Keep the published archive intact if a run is retried after a tap update fails.
+          release=$(gh release view "$tag" --json isDraft,assets --jq \
+            '[.isDraft, any(.assets[]; .name == "Tifon.zip" and .state == "uploaded")] | @tsv')
+          read -r draft uploaded <<< "$release"
+          if [[ "$uploaded" == false ]]; then
+            gh release upload "$tag" "$RUNNER_TEMP/Tifon.zip" --clobber
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release edit "$tag" --draft=false
+          fi
+          gh release download "$tag" --pattern Tifon.zip --output "$RUNNER_TEMP/published-Tifon.zip"
+
+      - name: Check out Homebrew tap
+        uses: actions/checkout@v6
+        with:
+          repository: mishamyrt/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Publish Homebrew cask
+        working-directory: homebrew-tap
+        run: |
+          version=${GITHUB_REF_NAME#v.}
+          cask=Casks/tifon.rb
+          if [[ -f "$cask" ]] && ruby -rrubygems/version -e '
+            current = File.read(ARGV[0])[/^  version "([^"]+)"/, 1]
+            exit false unless current
+            exit(Gem::Version.new(current) > Gem::Version.new(ARGV[1]))
+          ' "$cask" "$version"; then
+            echo 'The tap already has a newer Tifon version.'
+            exit 0
+          fi
+
+          homepage="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          sha256=$(shasum -a 256 "$RUNNER_TEMP/published-Tifon.zip")
+          mkdir -p Casks
+          cat > "$cask" <<EOF
+          cask "tifon" do
+            version "$version"
+            sha256 "${sha256%% *}"
+
+            url "$homepage/releases/download/$GITHUB_REF_NAME/Tifon.zip"
+            name "Tifon"
+            desc "TIFF and BigTIFF viewer for orthophotos"
+            homepage "$homepage"
+
+            app "Tifon.app"
+
+            preflight_steps do
+              run "/usr/bin/xattr", args: ["-drs", "com.apple.quarantine", "{{staged_path}}/Tifon.app"]
+            end
+          end
+          EOF
+          ruby -c "$cask"
+          git add "$cask"
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "tifon $version"
+          git pull --rebase origin main
+          git push origin HEAD:main
