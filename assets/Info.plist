@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>Tifon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.konung-yaropolk.tifon.local</string>
+    <string>co.myrt.tifon</string>
     <key>CFBundleExecutable</key>
     <string>Tifon</string>
     <key>CFBundlePackageType</key>

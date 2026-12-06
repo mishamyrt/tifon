@@ -17,6 +17,8 @@ fast-tiff-lib = "0.28.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 memmap2 = "0.9"
 rfd = "0.18"
+tempfile = "3"
+tiff = { version = "0.11", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

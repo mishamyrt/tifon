@@ -7,11 +7,14 @@ mod raster;
 use eframe::egui::{
     self, pos2, vec2, Color32, ColorImage, Context, Pos2, Rect, TextureHandle, Vec2,
 };
-use raster::{Patch, Raster};
+use raster::{Mask, Patch, Raster};
+use std::future::Future;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{mpsc, Arc};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 const APP_NAME: &str = "Tifon";
@@ -60,11 +63,50 @@ fn main() -> eframe::Result {
     )
 }
 
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Open,
+    Export,
+    Select,
+    Deselect,
+}
+
+struct ExportSize {
+    source: [u32; 2],
+    pixels: [u32; 2],
+}
+
+impl ExportSize {
+    fn limits(&self, axis: usize) -> u32 {
+        let [side, other] = self.source.map(u64::from);
+        let (side, other) = if axis == 0 {
+            (side, other)
+        } else {
+            (other, side)
+        };
+        (u64::from(u32::MAX) * side / other).min(u64::from(u32::MAX)) as u32
+    }
+
+    fn set_axis(&mut self, axis: usize, pixels: u32) {
+        let other = 1 - axis;
+        let pixels = pixels.clamp(1, self.limits(axis));
+        let divisor = u64::from(self.source[axis]);
+        self.pixels[axis] = pixels;
+        self.pixels[other] = ((u64::from(pixels) * u64::from(self.source[other]) + divisor / 2)
+            / divisor)
+            .max(1) as u32;
+    }
+}
+
 #[derive(Default)]
 struct Viewer {
     opening: Option<Task<Raster>>,
     document: Option<Document>,
     error: Option<String>,
+    export_size: Option<ExportSize>,
+    save_dialog: Option<Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>>,
+    exporting: Option<Task<()>>,
+    export_result: Option<Result<(), String>>,
 }
 
 impl Viewer {
@@ -81,6 +123,8 @@ impl Viewer {
             .to_string_lossy();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} • {APP_NAME}")));
         self.document = None;
+        self.export_size = None;
+        self.save_dialog = None;
         self.error = None;
         self.opening = Some(Task::spawn(ctx, move |_| Raster::open(&path).map(Some)));
     }
@@ -104,10 +148,219 @@ impl Viewer {
             }
         }
     }
+
+    fn can_export(&self) -> bool {
+        self.export_size.is_none()
+            && self.exporting.is_none()
+            && self.document.as_ref().is_some_and(|doc| !doc.selecting)
+    }
+
+    fn can_select(&self) -> bool {
+        self.export_size.is_none() && self.document.as_ref().is_some_and(|doc| !doc.selecting)
+    }
+
+    fn can_deselect(&self) -> bool {
+        self.export_size.is_none() && self.document.as_ref().is_some_and(|doc| doc.mask.is_some())
+    }
+
+    fn menu_action(&mut self, action: MenuAction, ctx: &Context) {
+        match action {
+            MenuAction::Open if self.save_dialog.is_none() => self.open_dialog(ctx),
+            MenuAction::Export if self.can_export() => {
+                if let Some(doc) = &self.document {
+                    let source = doc.raster.export_size(doc.mask.as_ref());
+                    if !source.contains(&0) {
+                        self.export_size = Some(ExportSize {
+                            source,
+                            pixels: source,
+                        });
+                    }
+                }
+            }
+            MenuAction::Select if self.can_select() => {
+                if let Some(doc) = &mut self.document {
+                    doc.selection.clear();
+                    doc.mask = None;
+                    doc.selecting = true;
+                }
+            }
+            MenuAction::Deselect if self.can_deselect() => {
+                if let Some(doc) = &mut self.document {
+                    doc.selection.clear();
+                    doc.mask = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        egui::Panel::top("menus").show_inside(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    let open = ui.button("Open…").clicked();
+                    let export = ui
+                        .add_enabled(self.can_export(), egui::Button::new("Export…"))
+                        .clicked();
+                    if open || export {
+                        ui.close();
+                        self.menu_action(
+                            if open {
+                                MenuAction::Open
+                            } else {
+                                MenuAction::Export
+                            },
+                            ctx,
+                        );
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    let select = ui
+                        .add_enabled(self.can_select(), egui::Button::new("Select Area…"))
+                        .clicked();
+                    let deselect = ui
+                        .add_enabled(self.can_deselect(), egui::Button::new("Deselect Area"))
+                        .clicked();
+                    if select || deselect {
+                        ui.close();
+                        self.menu_action(
+                            if select {
+                                MenuAction::Select
+                            } else {
+                                MenuAction::Deselect
+                            },
+                            ctx,
+                        );
+                    }
+                });
+            });
+        });
+    }
+
+    fn export_dialog(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        if self.save_dialog.is_some() {
+            return;
+        }
+        let (Some(size), Some(doc)) = (&mut self.export_size, &self.document) else {
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::new("export_tiff")).show(ctx, |ui| {
+            ui.set_width(280.0);
+            ui.heading("Export TIFF");
+            ui.label(if doc.mask.is_some() {
+                "Selected area"
+            } else {
+                "Whole image"
+            });
+            ui.add_space(8.0);
+            egui::Grid::new("export_dimensions").show(ui, |ui| {
+                for (axis, label) in ["Width", "Height"].into_iter().enumerate() {
+                    ui.label(label);
+                    let mut pixels = size.pixels[axis];
+                    let changed = ui
+                        .add(
+                            egui::DragValue::new(&mut pixels)
+                                .range(1..=size.limits(axis))
+                                .suffix(" px"),
+                        )
+                        .changed();
+                    if changed {
+                        size.set_axis(axis, pixels);
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.weak("Aspect ratio locked");
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let export = ui.button("Save TIFF…").clicked();
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                export
+            })
+            .inner
+        });
+
+        if response.inner {
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .add_filter("TIFF", &["tif", "tiff"])
+                .set_file_name(if doc.mask.is_some() {
+                    "selection.tif"
+                } else {
+                    "export.tif"
+                });
+            self.save_dialog = Some(Box::pin(dialog.save_file()));
+            ctx.request_repaint();
+        } else if response.should_close() {
+            self.export_size = None;
+        }
+    }
+
+    fn poll_save_dialog(&mut self, ctx: &Context) {
+        let Some(dialog) = &mut self.save_dialog else {
+            return;
+        };
+        // Poll on the UI thread so AppKit can present a sheet without nesting the event loop.
+        let Poll::Ready(file) = dialog
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(Waker::noop()))
+        else {
+            ctx.request_repaint_after(PROGRESS_REFRESH);
+            return;
+        };
+        self.save_dialog = None;
+        let (Some(file), Some(size), Some(doc)) = (file, &self.export_size, &self.document) else {
+            return;
+        };
+        let path = file.path();
+        let path = if path.extension().is_none() {
+            path.with_extension("tif")
+        } else {
+            path.to_owned()
+        };
+        let raster = Arc::clone(&doc.raster);
+        let mask = doc.mask.clone();
+        let pixels = size.pixels;
+        self.export_size = None;
+        self.export_result = None;
+        self.exporting = Some(Task::spawn(ctx, move |progress| {
+            raster.export(mask.as_ref(), pixels, &path, |value| {
+                progress.percent.store(value, Relaxed);
+            })?;
+            Ok(Some(()))
+        }));
+    }
+
+    fn export_status(&self, ui: &mut egui::Ui) {
+        if let Some(task) = &self.exporting {
+            let percent = task.progress.percent.load(Relaxed);
+            ui.spinner();
+            ui.label(format!("Exporting TIFF… {percent}%"));
+            ui.ctx().request_repaint_after(PROGRESS_REFRESH);
+        } else if let Some(result) = &self.export_result {
+            match result {
+                Ok(()) => {
+                    ui.label("TIFF exported");
+                }
+                Err(error) => {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(error).color(ui.visuals().error_fg_color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(error);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for Viewer {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let dropped = ctx.input(|i| {
             i.raw
@@ -121,7 +374,9 @@ impl eframe::App for Viewer {
             self.open(&ctx, path);
         }
         #[cfg(target_os = "macos")]
-        let open_requested = macos_open::take_open_request();
+        if let Some(action) = macos_open::take_menu_action() {
+            self.menu_action(action, &ctx);
+        }
         #[cfg(not(target_os = "macos"))]
         let open_requested = ctx.input_mut(|input| {
             input.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -129,21 +384,38 @@ impl eframe::App for Viewer {
                 egui::Key::O,
             ))
         });
+        #[cfg(not(target_os = "macos"))]
         if open_requested {
-            self.open_dialog(&ctx);
+            self.menu_action(MenuAction::Open, &ctx);
         }
         self.poll_open();
+        self.poll_save_dialog(&ctx);
+        if let Some(result) = self.exporting.as_ref().and_then(Task::poll) {
+            self.exporting = None;
+            self.export_result = Some(
+                result
+                    .map(|_| ())
+                    .map_err(|error| format!("Failed to export TIFF: {error:#}")),
+            );
+        }
         if let Some(doc) = &mut self.document {
             doc.poll(&ctx, &mut self.error);
         }
 
+        #[cfg(target_os = "macos")]
+        macos_open::update_menus(self.can_export(), self.can_select(), self.can_deselect());
+        #[cfg(not(target_os = "macos"))]
+        self.menu_bar(ui, &ctx);
+
         egui::Panel::bottom("status").show_inside(ui, |ui| {
+            if self.document.as_ref().is_some_and(|doc| doc.selecting) {
+                ui.label("Click to add corners. Enter to finish, Esc to cancel.");
+            }
+            if self.exporting.is_some() || self.export_result.is_some() {
+                ui.horizontal(|ui| self.export_status(ui));
+            }
             ui.horizontal(|ui| {
                 ui.set_min_height(ui.spacing().interact_size.y);
-                #[cfg(not(target_os = "macos"))]
-                if ui.button("Open…").clicked() {
-                    self.open_dialog(&ctx);
-                }
                 if let Some(doc) = &mut self.document {
                     if ui.button("Fit").clicked() {
                         doc.fit = true;
@@ -190,6 +462,7 @@ impl eframe::App for Viewer {
                 ui.centered_and_justified(|ui| ui.label("Open or drop a TIFF to view it."));
             }
         });
+        self.export_dialog(&ctx, frame);
     }
 }
 
@@ -255,6 +528,9 @@ struct Document {
     pending: Option<(Patch, Task<ColorImage>)>,
     failed: Option<Patch>,
     last_move: Option<Instant>,
+    selecting: bool,
+    selection: Vec<[f64; 2]>,
+    mask: Option<Mask>,
 }
 
 impl Document {
@@ -273,6 +549,16 @@ impl Document {
             pending: None,
             failed: None,
             last_move: None,
+            selecting: false,
+            selection: Vec::new(),
+            mask: None,
+        }
+    }
+
+    fn finish_selection(&mut self) {
+        if let Some(mask) = Mask::new(&self.selection) {
+            self.mask = Some(mask);
+            self.selecting = false;
         }
     }
 
@@ -309,7 +595,14 @@ impl Document {
         if view.width() < 1.0 || view.height() < 1.0 {
             return;
         }
-        let response = ui.allocate_rect(view, egui::Sense::drag());
+        let response = ui.allocate_rect(
+            view,
+            if self.selecting {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::drag()
+            },
+        );
         let fit_zoom = (view.width() / self.size.x)
             .min(view.height() / self.size.y)
             .min(1.0);
@@ -361,7 +654,11 @@ impl Document {
                 1.0
             };
             let factor = gesture * 1.45f32.powf((notches + keys as f32).clamp(-4.0, 4.0));
-            let pan = if response.dragged() {
+            let drag_pan = response.dragged()
+                && (!self.selecting
+                    || input.pointer.secondary_down()
+                    || input.pointer.middle_down());
+            let pan = if drag_pan {
                 input.pointer.delta()
             } else if cursor.is_some() && factor == 1.0 {
                 input.smooth_scroll_delta()
@@ -406,8 +703,70 @@ impl Document {
 
         let visible = image.intersect(view);
         if visible.is_positive() {
+            self.selection_on_canvas(&response, &painter, image, visible);
             let max_edge = ctx.input(|i| i.max_texture_side).clamp(1, 4096) as u32;
             self.request(ctx, image, visible, max_edge);
+        }
+    }
+
+    fn selection_on_canvas(
+        &mut self,
+        response: &egui::Response,
+        painter: &egui::Painter,
+        image: Rect,
+        visible: Rect,
+    ) {
+        let [w, h] = self.raster.levels[0].size().map(f64::from);
+        if self.selecting {
+            response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::Crosshair);
+            if response.clicked() {
+                if let Some(pos) = response
+                    .interact_pointer_pos()
+                    .filter(|&p| visible.contains(p))
+                {
+                    let delta = pos - image.min;
+                    self.selection.push([
+                        (f64::from(delta.x) / f64::from(image.width())).clamp(0.0, 1.0) * w,
+                        (f64::from(delta.y) / f64::from(image.height())).clamp(0.0, 1.0) * h,
+                    ]);
+                }
+            }
+            let ctx = response.ctx.clone();
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.selecting = false;
+                self.selection.clear();
+                ctx.request_repaint();
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                self.finish_selection();
+                ctx.request_repaint();
+            }
+        }
+
+        if self.selection.is_empty() {
+            return;
+        }
+        let points: Vec<_> = self
+            .selection
+            .iter()
+            .map(|&[x, y]| image.min + vec2((x / w) as f32, (y / h) as f32) * image.size())
+            .collect();
+        let painter = painter.with_clip_rect(visible);
+        let color = Color32::from_rgb(103, 221, 255);
+        for &point in &points {
+            painter.circle_filled(point, 3.0, color);
+        }
+        let stroke = egui::Stroke::new(2.0_f32, color);
+        if self.selecting {
+            if let Some(pos) = response.hover_pos().filter(|&p| visible.contains(p)) {
+                painter.line_segment([*points.last().expect("selection point"), pos], stroke);
+            }
+            if points.len() > 1 {
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        } else {
+            painter.add(egui::Shape::closed_line(points, stroke));
         }
     }
 
@@ -516,7 +875,24 @@ fn format_file_size(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_file_size;
+    use super::{format_file_size, ExportSize};
+
+    #[test]
+    fn editing_either_dimension_uses_the_source_aspect_ratio() {
+        let source = [6000, 4000];
+        let mut size = ExportSize {
+            source,
+            pixels: source,
+        };
+        size.set_axis(0, 1200);
+        assert_eq!(size.pixels, [1200, 800]);
+        size.set_axis(1, 333);
+        assert_eq!(size.pixels, [500, 333]);
+        size.set_axis(0, 6000);
+        assert_eq!(size.pixels, source);
+        size.set_axis(1, 0);
+        assert_eq!(size.pixels, [2, 1]);
+    }
 
     #[test]
     fn file_size_uses_decimal_units() {

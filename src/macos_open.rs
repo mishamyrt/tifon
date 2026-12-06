@@ -37,16 +37,18 @@
 //! CoreServices (Apple Event Manager), CoreFoundation (notification center),
 //! and libobjc (runtime).
 
+use crate::MenuAction;
 use eframe::egui;
+use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::ns_string;
+use std::cell::RefCell;
 use std::ffi::{c_void, CStr, OsString};
 use std::os::raw::{c_char, c_long};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 // --- Apple Event Manager FFI (CoreServices.framework) --------------------
@@ -208,59 +210,132 @@ fn deliver(paths: Vec<PathBuf>) {
 pub fn set_ctx(ctx: egui::Context) {
     let _ = ctx_slot().set(ctx);
     install_ae_handler();
-    install_file_menu();
+    install_menus();
 }
 
-static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static MENU_ACTION: Mutex<Option<MenuAction>> = Mutex::new(None);
 
-pub fn take_open_request() -> bool {
-    OPEN_REQUESTED.swap(false, Relaxed)
+thread_local! {
+    static DOCUMENT_ITEMS: RefCell<Vec<Retained<NSMenuItem>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn install_file_menu() {
+pub fn take_menu_action() -> Option<MenuAction> {
+    MENU_ACTION.lock().ok()?.take()
+}
+
+pub fn update_menus(export: bool, select: bool, deselect: bool) {
+    DOCUMENT_ITEMS.with_borrow(|items| {
+        for (item, enabled) in items.iter().zip([export, select, deselect]) {
+            if item.isEnabled() != enabled {
+                item.setEnabled(enabled);
+            }
+        }
+    });
+}
+
+fn install_menus() {
     let mtm = MainThreadMarker::new().expect("eframe creates the app on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     let (Some(menu_bar), Some(delegate)) = (app.mainMenu(), app.delegate()) else {
-        eprintln!("macOS: couldn't install the File menu");
+        eprintln!("macOS: couldn't install the File and Edit menus");
         return;
     };
     let target: &objc2::runtime::AnyObject = delegate.as_ref();
-    let action_name = c"tifonOpenFile:";
-    // SAFETY: winit owns the delegate for the event loop's lifetime. The
-    // action's signature matches AppKit's void action(id sender) convention.
-    unsafe {
-        if class_addMethod(
-            std::ptr::from_ref(target.class()).cast_mut().cast(),
-            sel_registerName(action_name.as_ptr()),
+    let file = NSMenu::initWithTitle(mtm.alloc(), ns_string!("File"));
+    let edit = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Edit"));
+    file.setAutoenablesItems(false);
+    edit.setAutoenablesItems(false);
+
+    let actions = [
+        (
+            &file,
+            ns_string!("Open…"),
+            c"tifonOpenFile:",
+            ns_string!("o"),
             request_open as *mut c_void,
-            c"v@:@".as_ptr(),
-        ) == 0
-        {
-            eprintln!("macOS: couldn't register the File menu action");
+        ),
+        (
+            &file,
+            ns_string!("Export…"),
+            c"tifonExport:",
+            ns_string!(""),
+            request_export as *mut c_void,
+        ),
+        (
+            &edit,
+            ns_string!("Select Area…"),
+            c"tifonSelectArea:",
+            ns_string!(""),
+            request_select as *mut c_void,
+        ),
+        (
+            &edit,
+            ns_string!("Deselect Area"),
+            c"tifonDeselectArea:",
+            ns_string!(""),
+            request_deselect as *mut c_void,
+        ),
+    ];
+    for (index, (menu, title, action, key, handler)) in actions.into_iter().enumerate() {
+        // SAFETY: winit owns the delegate for the event loop's lifetime. Each
+        // handler matches AppKit's void action(id sender) convention.
+        let registered = unsafe {
+            class_addMethod(
+                std::ptr::from_ref(target.class()).cast_mut().cast(),
+                sel_registerName(action.as_ptr()),
+                handler,
+                c"v@:@".as_ptr(),
+            )
+        };
+        if registered == 0 {
+            eprintln!("macOS: couldn't register a menu action");
             return;
         }
+        let item = unsafe {
+            menu.addItemWithTitle_action_keyEquivalent(title, Some(Sel::register(action)), key)
+        };
+        unsafe { item.setTarget(Some(target)) };
+        if index != 0 {
+            item.setEnabled(false);
+            DOCUMENT_ITEMS.with_borrow_mut(|items| items.push(item));
+        }
+    }
 
-        let file = NSMenu::initWithTitle(mtm.alloc(), ns_string!("File"));
-        let open = file.addItemWithTitle_action_keyEquivalent(
-            ns_string!("Open…"),
-            Some(Sel::register(action_name)),
-            ns_string!("o"),
-        );
-        open.setTarget(Some(target));
-
+    for (index, (menu, title)) in [(&file, ns_string!("File")), (&edit, ns_string!("Edit"))]
+        .into_iter()
+        .enumerate()
+    {
         let item = NSMenuItem::new(mtm);
-        item.setTitle(ns_string!("File"));
-        menu_bar.insertItem_atIndex(&item, 1.min(menu_bar.numberOfItems()));
-        menu_bar.setSubmenu_forItem(Some(&file), &item);
+        item.setTitle(title);
+        menu_bar.insertItem_atIndex(&item, ((index + 1) as isize).min(menu_bar.numberOfItems()));
+        menu_bar.setSubmenu_forItem(Some(menu), &item);
     }
 }
 
-extern "C" fn request_open(_this: *mut c_void, _cmd: *const c_void, _sender: *mut c_void) {
-    // Show the dialog after AppKit has finished handling the menu action.
-    OPEN_REQUESTED.store(true, Relaxed);
+fn request(action: MenuAction) {
+    // Show dialogs after AppKit has finished handling the menu action.
+    if let Ok(mut pending) = MENU_ACTION.lock() {
+        *pending = Some(action);
+    }
     if let Some(ctx) = ctx_slot().get() {
         ctx.request_repaint();
     }
+}
+
+extern "C" fn request_open(_: *mut c_void, _: *const c_void, _: *mut c_void) {
+    request(MenuAction::Open);
+}
+
+extern "C" fn request_export(_: *mut c_void, _: *const c_void, _: *mut c_void) {
+    request(MenuAction::Export);
+}
+
+extern "C" fn request_select(_: *mut c_void, _: *const c_void, _: *mut c_void) {
+    request(MenuAction::Select);
+}
+
+extern "C" fn request_deselect(_: *mut c_void, _: *const c_void, _: *mut c_void) {
+    request(MenuAction::Deselect);
 }
 
 /// Drain any paths delivered since the last call.

@@ -4,7 +4,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use eframe::egui::{Color32, ColorImage};
 use fast_tiff_lib::ifd::{read_header, read_ifd, RawIfdEntry, TiffFlavor};
-use fast_tiff_lib::index::Bytes;
+use fast_tiff_lib::index::{Bytes, Region};
 use fast_tiff_lib::{
     decode::read_frame_bytes_into, ByteOrder, Compression, FrameInfo, SampleFormat, TiffStack,
 };
@@ -12,6 +12,9 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
+
+mod export;
+pub use export::Mask;
 
 pub struct Raster {
     data: Bytes,
@@ -163,79 +166,33 @@ impl Raster {
                 return Ok(None);
             }
             let y = patch.y.start + output_y as u32 * patch.step;
-            let band = frame.crop(patch.x.clone(), y..y + 1)?;
-            let cropped = &band.frame;
-            let area = cropped.pixel_count()?;
-            let samples = area
-                .checked_mul(usize::from(cropped.samples_per_pixel))
-                .context("TIFF band size overflow")?;
-            let expected = samples
-                .checked_mul(if cropped.bits_per_sample == 16 { 2 } else { 1 })
-                .context("TIFF band size overflow")?;
-            let padded = cropped.tile_size.map_or(expected as u64, |(tw, th)| {
-                let tiles = u64::from(cropped.width.div_ceil(tw));
-                tiles
-                    .saturating_mul(tw.into())
-                    .saturating_mul(th.into())
-                    .saturating_mul(cropped.samples_per_pixel.into())
-                    .saturating_mul(if cropped.bits_per_sample == 16 { 2 } else { 1 })
-            });
-            ensure!(
-                padded <= 128 * 1024 * 1024,
-                "A TIFF strip or tile row is too large to decode. Use smaller tiles or strips."
-            );
-            read_frame_bytes_into(
-                &self.data,
-                cropped,
-                self.order,
-                ByteOrder::host(),
-                &mut bytes,
-            )?;
-            ensure!(
-                bytes.len() == expected && band.rows.contains(&y),
-                "Incomplete TIFF band"
-            );
-            let tile_width = cropped.width as usize;
-            let spp = usize::from(cropped.samples_per_pixel);
-            let planar = cropped.is_planar();
-            let sample = |pixel: usize, channel: usize| {
-                let i = if planar {
-                    channel * area + pixel
-                } else {
-                    pixel * spp + channel
-                };
-                if cropped.bits_per_sample == 16 {
-                    (u16::from_ne_bytes([bytes[i * 2], bytes[i * 2 + 1]]) >> 8) as u8
-                } else {
-                    bytes[i]
-                }
-            };
+            let band = self.read_band(level, patch.x.clone(), y, &mut bytes)?;
+            let shift = if frame.bits_per_sample == 16 { 8 } else { 0 };
             let band_end = y
                 .saturating_sub(y % band_height)
                 .saturating_add(band_height);
-            let next_y = band.rows.end.min(band_end).min(patch.y.end);
+            let next_y = band.region.rows.end.min(band_end).min(patch.y.end);
             let next_output = (next_y - patch.y.start).div_ceil(patch.step) as usize;
             for row in output_y..next_output {
                 let y = patch.y.start + row as u32 * patch.step;
-                let start = (y - band.rows.start) as usize * tile_width;
                 for col in 0..width {
                     let x = patch.x.start + col as u32 * patch.step;
-                    let pixel = start + (x - band.cols.start) as usize;
-                    let [r, g, b] = match cropped.photometric {
-                        2 => [sample(pixel, 0), sample(pixel, 1), sample(pixel, 2)],
+                    let sample = |channel| (band.sample(&bytes, x, y, channel) >> shift) as u8;
+                    let [r, g, b] = match frame.photometric {
+                        2 => [sample(0), sample(1), sample(2)],
                         3 => level
                             .palette
-                            .get(usize::from(sample(pixel, 0)))
+                            .get(usize::from(sample(0)))
                             .copied()
                             .context("TIFF palette index is out of range")?,
                         gray => {
-                            let value = sample(pixel, 0);
+                            let value = sample(0);
                             [if gray == 0 { 255 - value } else { value }; 3]
                         }
                     };
                     let color = match level.alpha {
-                        1 => Color32::from_rgba_premultiplied(r, g, b, sample(pixel, spp - 1)),
-                        2 => Color32::from_rgba_unmultiplied(r, g, b, sample(pixel, spp - 1)),
+                        1 => Color32::from_rgba_premultiplied(r, g, b, sample(band.spp - 1)),
+                        2 => Color32::from_rgba_unmultiplied(r, g, b, sample(band.spp - 1)),
                         _ => Color32::from_rgb(r, g, b),
                     };
                     pixels.push(color);
@@ -244,6 +201,65 @@ impl Raster {
             output_y = next_output;
         }
         Ok(Some(ColorImage::new([width, height], pixels)))
+    }
+
+    fn read_band(&self, level: &Level, x: Range<u32>, y: u32, bytes: &mut Vec<u8>) -> Result<Band> {
+        let region = level.frame.crop(x, y..y + 1)?;
+        let frame = &region.frame;
+        let area = frame.pixel_count()?;
+        let spp = usize::from(frame.samples_per_pixel);
+        let wide = frame.bits_per_sample == 16;
+        let sample_bytes = if wide { 2 } else { 1 };
+        let expected = area
+            .checked_mul(spp * sample_bytes)
+            .context("TIFF band size overflow")?;
+        let padded = frame.tile_size.map_or(expected as u64, |(tw, th)| {
+            u64::from(frame.width.div_ceil(tw))
+                .saturating_mul(tw.into())
+                .saturating_mul(th.into())
+                .saturating_mul((spp * sample_bytes) as u64)
+        });
+        ensure!(
+            padded <= 128 * 1024 * 1024,
+            "A TIFF strip or tile row is too large to decode. Use smaller tiles or strips."
+        );
+        read_frame_bytes_into(&self.data, frame, self.order, ByteOrder::host(), bytes)?;
+        ensure!(
+            bytes.len() == expected && region.rows.contains(&y),
+            "Incomplete TIFF band"
+        );
+        Ok(Band {
+            planar: frame.is_planar(),
+            region,
+            area,
+            spp,
+            wide,
+        })
+    }
+}
+
+struct Band {
+    region: Region,
+    area: usize,
+    spp: usize,
+    planar: bool,
+    wide: bool,
+}
+
+impl Band {
+    fn sample(&self, bytes: &[u8], x: u32, y: u32, channel: usize) -> u16 {
+        let pixel = (y - self.region.rows.start) as usize * self.region.frame.width as usize
+            + (x - self.region.cols.start) as usize;
+        let i = if self.planar {
+            channel * self.area + pixel
+        } else {
+            pixel * self.spp + channel
+        };
+        if self.wide {
+            u16::from_ne_bytes([bytes[i * 2], bytes[i * 2 + 1]])
+        } else {
+            u16::from(bytes[i])
+        }
     }
 }
 
@@ -542,6 +558,69 @@ mod tests {
             frame(&mut app, Vec::new());
             assert_eq!(ctx.zoom_factor(), ui_zoom, "{key:?}");
         }
+    }
+
+    #[test]
+    fn canvas_clicks_close_a_selection_in_source_coordinates() {
+        use eframe::{egui, App};
+        let raster = Raster::index(tiled_pyramid(false).into()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = crate::Viewer::new(&ctx);
+        let mut doc = crate::Document::new(raster);
+        doc.fit = false;
+        doc.zoom = 10.0;
+        app.document = Some(doc);
+        app.menu_action(crate::MenuAction::Select, &ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let frame = |app: &mut crate::Viewer, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()))
+        };
+        frame(&mut app, Vec::new());
+        for pos in [
+            egui::pos2(395.0, 277.0),
+            egui::pos2(405.0, 277.0),
+            egui::pos2(405.0, 282.0),
+        ] {
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        }
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let doc = app.document.as_ref().unwrap();
+        assert_eq!(doc.selection.len(), 3);
+        assert!(doc.mask.is_some());
+        assert!(!doc.selecting);
+        assert!((doc.selection[1][0] - doc.selection[0][0] - 1.0).abs() < 1e-10);
+        let selected_size = doc.raster.export_size(doc.mask.as_ref());
+        app.menu_action(crate::MenuAction::Export, &ctx);
+        assert_eq!(app.export_size.take().unwrap().pixels, selected_size);
+
+        app.menu_action(crate::MenuAction::Deselect, &ctx);
+        app.menu_action(crate::MenuAction::Export, &ctx);
+        assert_eq!(app.export_size.take().unwrap().pixels, [16, 16]);
     }
 
     #[test]
