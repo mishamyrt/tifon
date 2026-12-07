@@ -1,3 +1,13 @@
+## [0.1.1] - 2026-12-07
+
+### 🚀 Features
+
+- Add export
+- Add windows support
+
+### ⚙️ Miscellaneous Tasks
+
+- Release 0.1.1 🔥
 ## [0.1.0] - 2026-12-04
 
 ### 🚀 Features

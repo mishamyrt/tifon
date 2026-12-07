@@ -1,7 +1,7 @@
 .PHONY: build
 
 APP := target/Tifon.app
-VERSION := 0.1.0
+VERSION := 0.1.1
 
 build:
 	@test "$$(uname -s)" = Darwin || { printf '%s\n' 'make build requires macOS'; exit 1; }
