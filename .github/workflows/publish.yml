@@ -13,7 +13,33 @@ concurrency:
   queue: max
 
 jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build Tifon.exe
+        run: cargo build --locked --release --bin Tifon --target-dir target --target x86_64-pc-windows-msvc
+
+      - name: Archive Tifon.exe
+        run: Compress-Archive -LiteralPath target/x86_64-pc-windows-msvc/release/Tifon.exe -DestinationPath "$env:RUNNER_TEMP/Tifon-windows-x64.zip"
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: tifon-windows-x64
+          path: ${{ runner.temp }}/Tifon-windows-x64.zip
+          if-no-files-found: error
+          overwrite: true
+
   publish:
+    needs: build-windows
     runs-on: macos-15
     timeout-minutes: 45
     defaults:
@@ -71,6 +97,12 @@ jobs:
           codesign --verify --strict --all-architectures "$app"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Tifon.zip"
 
+      - name: Download Windows archive
+        uses: actions/download-artifact@v8
+        with:
+          name: tifon-windows-x64
+          path: ${{ runner.temp }}
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,14 +112,15 @@ jobs:
             gh release create "$tag" --verify-tag --draft --generate-notes --title "Tifon ${tag#v}"
           fi
 
-          # Keep the published archive intact if a run is retried after a tap update fails.
-          release=$(gh release view "$tag" --json isDraft,assets --jq \
-            '[.isDraft, any(.assets[]; .name == "Tifon.zip" and .state == "uploaded")] | @tsv')
-          read -r draft uploaded <<< "$release"
-          if [[ "$uploaded" == false ]]; then
-            gh release upload "$tag" "$RUNNER_TEMP/Tifon.zip" --clobber
-          fi
-          if [[ "$draft" == true ]]; then
+          # Keep previously uploaded archives intact on retries.
+          release=$(gh release view "$tag" --json isDraft,assets)
+          uploaded=$(jq -r '.assets[] | select(.state == "uploaded") | .name' <<< "$release")
+          for archive in Tifon.zip Tifon-windows-x64.zip; do
+            if ! grep -Fxq -- "$archive" <<< "$uploaded"; then
+              gh release upload "$tag" "$RUNNER_TEMP/$archive" --clobber
+            fi
+          done
+          if [[ $(jq -r .isDraft <<< "$release") == true ]]; then
             gh release edit "$tag" --draft=false
           fi
           gh release download "$tag" --pattern Tifon.zip --output "$RUNNER_TEMP/published-Tifon.zip"

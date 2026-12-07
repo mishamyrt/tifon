@@ -194,7 +194,25 @@ impl Viewer {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        egui::Panel::top("toolbar").show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, action, enabled) in [
+                    ("Open…", MenuAction::Open, self.save_dialog.is_none()),
+                    ("Export…", MenuAction::Export, self.can_export()),
+                    ("Select Area…", MenuAction::Select, self.can_select()),
+                    ("Deselect Area", MenuAction::Deselect, self.can_deselect()),
+                ] {
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        self.menu_action(action, ctx);
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         egui::Panel::top("menus").show_inside(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -404,7 +422,9 @@ impl eframe::App for Viewer {
 
         #[cfg(target_os = "macos")]
         macos_open::update_menus(self.can_export(), self.can_select(), self.can_deselect());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        self.toolbar(ui, &ctx);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         self.menu_bar(ui, &ctx);
 
         egui::Panel::bottom("status").show_inside(ui, |ui| {
